@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- [docs/performance.md](docs/performance.md)：Linux 掉帧诊断报告。两个根因（内核计时源退化为
+  HPET、CPU 侧信道缓解叠加 Wine 的 Syscall User Dispatch）与对应的启动参数修法，
+  含完整测量方法、排除项与被否证的假设。
+
 ### Changed
 
 - README 增加「相关项目与横向对比」：dwproton（改 Wine）、azur-sdk-qt（桥接宿主）、

@@ -88,6 +88,7 @@ apfix doctor   环境体检：游戏目录 / DLL / prefix / dwproton / 残留进
 | [docs/patches.md](docs/patches.md) | 每个补丁的汇编上下文、改写字节、为什么这么改、踩过的坑 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | 黑屏、看不见窗口、输入没反应、补丁失配、游戏更新后怎么办 |
 | [docs/faq.md](docs/faq.md) | 会不会被反作弊盯上、能不能用于其他游戏、为什么不做成 DLL 注入 |
+| [docs/performance.md](docs/performance.md) | 帧率只有 Windows 一半的完整诊断：两处系统级根因、测量方法、前后对比 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、加补丁的流程、签名写法约定 |
 
 ---
@@ -142,6 +143,19 @@ tests/           签名、引擎、CLI 三组用例（不依赖游戏文件）
   代价是动了游戏文件，以及签名需要跟着 SDK 版本维护。
 
 三者互斥但不冲突：Wine 修好之后 `apfix revert` 撤掉补丁即可，反向也成立。
+
+## 性能：帧率只有 Windows 的一半？
+
+本项目只解决**黑屏**。如果你已经能进游戏、但帧率只有 Windows 的一半（典型 25–30 fps 对 60 fps，
+并且 GPU 占用明显没吃满），那是另外两个与游戏本身无关的系统级问题：
+
+| 根因 | 怎么认 | 修法 |
+| --- | --- | --- |
+| 计时源退化成 HPET | `current_clocksource` 里没有 `tsc`；perf 里 `read_hpet` 排进内核热点 | 启动参数加 `tsc=reliable` |
+| CPU 侧信道缓解 × Wine 的 Syscall User Dispatch | 主线程 30–50% 的 CPU 时间在内核态，IPC 长期低于 0.7 | 启动参数加 `mitigations=off`（有安全代价，可回滚） |
+
+在一台 Ryzen 5 5600H + RTX 3050 Laptop 上，两项合起来把 24.9 fps 拉到 **静止 60 fps / 跑动 45–55 fps**。
+完整证据链、可复现的测量方法与前后对比见 [docs/performance.md](docs/performance.md)。
 
 ## 状态
 
