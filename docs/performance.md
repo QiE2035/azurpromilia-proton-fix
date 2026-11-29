@@ -7,13 +7,15 @@
 | 硬件 | Ryzen 5 5600H（6C/12T）、RTX 3050 Laptop 4 GB、23 GiB RAM |
 | 症状起点 | 全程 25–30 fps，帧时间 40 ms 且极稳定（不是"卡顿"，是固定开销） |
 | 对照 | 同一份游戏文件在 Windows 下同画质约 60 fps |
-| 修复后 | 静止 60 fps，跑动 45–55 fps |
+| 修复后 | 大世界 30 → **≈50 fps**（瓶颈从 CPU 换成 GPU） |
 | 报告日期 | 2026-11-29 |
 
 > **关键词 / Keywords**：Azur Promilia 掉帧 · 蓝色星原 帧率低 · Linux 帧率只有 Windows 一半 ·
 > Proton/Wine 单线程瓶颈 · 内核态占比高 · SIGSYS · Syscall User Dispatch ·
 > clocksource HPET · `tsc=reliable` · CachyOS 游戏性能 · `mitigations=off` ·
 > hpet clocksource gaming · Wine syscall overhead · CPU mitigation overhead ·
+> 透明大页掉帧 · `transparent_hugepage=always` · `do_huge_pmd_wp_page` · THP 写时复制 ·
+> `CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS` · 缺页风暴 · page fault storm · hugepage CoW ·
 > IPC 低 · dTLB miss · Unity 2022 · DXVK
 >
 > **适用**：任何"同一份游戏 Windows 60 fps、Linux 只有一半，且 GPU 明显没吃满"的场景。
@@ -23,12 +25,14 @@
 
 ## 0. 一句话结论
 
-掉帧不是显卡、驱动、温度或 DXVK 翻译造成的，而是**两处"内核在替代码兜底"的固定开销叠加**：
+掉帧不是显卡、驱动、温度或 DXVK 翻译造成的，而是**三处"内核在替代码兜底"的固定开销叠加**：
 
 1. **计时源退化为 HPET** —— 内核没有启用 TSC，游戏每帧调用 `QueryPerformanceCounter` 全都变成系统调用去读 HPET。
 2. **CPU 侧信道缓解 + Wine 的 Syscall User Dispatch** —— 每次内核返回用户态都要额外处理，而 Wine 让这条路径每帧走几百次。
+3. **透明大页被编译成 `always`** —— 每次缺页都塞 2 MB 巨页，堆碎片化再加上 JIT 的 W^X，让内核每帧做上百次巨页写时复制。
 
-两处修完后帧率翻倍。前者是**这台机器的配置缺陷**（`tsc=reliable` 后恢复），后者是**CachyOS/Wine 当前生态的普遍开销**（`mitigations=off` 绕开）。
+三处修完后：新手村静止 60 fps、跑动 45–55 fps；大世界从 30 fps 回到 **≈50 fps**，此时主线程不再占满，瓶颈变成 GPU。
+其中第 1 项是**这台机器的配置缺陷**（`tsc=reliable` 后恢复），第 2 项是**CachyOS/Wine 当前生态的普遍开销**（`mitigations=off` 绕开），第 3 项是**发行版内核的编译默认值和这个场景不匹配**（改 `transparent_hugepage=madvise` 即可，无需重编内核）。
 
 ---
 
@@ -178,9 +182,101 @@
 
 ---
 
-## 6. 前后对比总表
+## 6. 根因三：透明大页被编译成 `always`
 
-| 指标 | 修复前（11-26 22:57） | 修复后 |
+前两个根因都表现为"每帧花在内核"，但内核具体在干什么，要等能采到内核符号才看得清。
+
+### 6.1 证据链
+
+```bash
+perf record -F 999 -e cycles --call-graph fp -p <游戏 pid> -o /tmp/az.data -- sleep 10
+```
+
+需要 `kernel.perf_event_paranoid=0`（否则内核事件被拒）与 `kernel.kptr_restrict=0`（否则符号地址被抹零）。
+23815 个样本里，**16.5% 全部落在缺页路径**：
+
+```
+16.49%  asm_exc_page_fault
+  └─ 12.15%  do_huge_pmd_wp_page          ← 2 MB 大页的写时复制
+       └─ vma_alloc_anon_folio_pmd
+            └─ vma_alloc_folio_noprof
+                 └─ alloc_pages_mpol
+                      └─ prep_new_page   ← 15.28%
+```
+
+配合计数（`/proc/vmstat` 与 `smaps_rollup`）：
+
+| 读数 | 值 |
+|---|---|
+| `thp_fault_alloc` | **3254 次/秒** ≈ 每帧 **108 次** 2 MB 页分配 |
+| 进程匿名内存 | 4513 MB，其中 `AnonHugePages` **2818 MB（62%）** |
+| 含大页的映射段 | 85 个 |
+| `transparent_hugepage/enabled` | `[always] madvise never` |
+
+### 6.2 为什么 `always` 在这个场景里最糟
+
+`do_huge_pmd_wp_page` 是"写时保护的 2 MB 巨页被写入"时内核要做的事：分配一块新的 2 MB 物理页、清零、把旧内容拷过去、再重新映射。单次成本是 4 KB 页的 512 倍。
+
+游戏的堆（Unity 分配器 + Wine）本身碎片化，还要配合 JIT 的 W^X（写完代码 `mprotect` 成只读，之后再要写入就触发巨页 CoW）。于是每帧出现上百次"申请 2 MB + 清零 + 复制"。
+
+这也解释了那个很反直觉的现象：**新手村 7 ms/帧内核时间，出去大世界直接翻倍到 15 ms/帧**——场景没变重，是流式加载把堆撑大、缺页变多，同一套机制被放大。
+
+### 6.3 这个 `always` 从哪来
+
+不是上游 Linux 的默认值：
+
+| 设置 | 值 | 来源 |
+|---|---|---|
+| `transparent_hugepage/enabled` | `always` | 内核编译默认 `CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y` |
+| `transparent_hugepage/defrag` | `defer+madvise` | `/usr/lib/tmpfiles.d/thp.conf`（`cachyos-settings` 包） |
+| `khugepaged/max_ptes_none` | `409` | `/usr/lib/tmpfiles.d/thp-shrinker.conf`（同一个包） |
+
+上游内核默认是 `CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y`，即只有程序主动 `madvise(MADV_HUGEPAGE)` 才给大页。
+CachyOS 为了"开箱性能"编译成 `ALWAYS`，再用 `max_ptes_none=409` 压制过度分配——那个文件的注释自己就写着"THP=always 会在稀疏访问的内存区过度分配巨页，导致内存压力和过早 OOM"。
+对带 W^X JIT、堆几个 GB 的游戏，这个默认值恰好是最坏情况。
+
+### 6.4 修复
+
+```bash
+# 立即生效（不用重启、不用重启游戏）
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+
+# 永久生效：写进内核命令行，和 tsc=reliable / mitigations=off 放一起
+sudo sed -i 's/ mitigations=off"/ mitigations=off transparent_hugepage=madvise"/' /etc/default/limine
+sudo limine-update
+```
+
+用 `madvise` 而不是 `never`：对游戏效果一致（游戏不主动申请巨页），但保留了其它程序（tcmalloc、数据库）主动要巨页的能力，副作用更小。
+
+### 6.5 效果
+
+| 指标 | `always` | `madvise` |
+|---|---|---|
+| 大世界跑动 FPS | 30 | **≈50（实测平均）** |
+| 每帧主线程 CPU | 29.4 ms（用户态 14.3 + 内核 15.1） | CPU 不再占满，限制方转为 GPU |
+| GPU 负载 | 58.6%，大量时间在等 CPU | 升到接近满载 |
+
+---
+
+
+## 7. 前后对比总表
+
+| 指标 | 修复前（11-26 22:57） | 修完 HPET + 缓解 | 修完 THP |
+|---|---|---|---|
+| 大世界跑动 FPS | 20–30 | 30 | **≈50** |
+| 新手村静止 FPS | 24.9 | **60** | — |
+| 帧时间 | 40.1 ms，93% 集中在 34–45 ms | ≈16.7 ms（静止） | ≈20 ms |
+| 每帧主线程 CPU | 23.9 ms（16.67 用户 + 7.35 内核） | — | 29.4 ms（14.3 用户 + 15.1 内核，改 THP 前） |
+| 计时源 | hpet（1851 ns/次） | **tsc（107 ns/次）** | tsc |
+| CPU 缓解 | TSA / SRSO / Spectre-v2 全开 | **全关（`mitigations=off`）** | 全关 |
+| 透明大页 | `always` | `always` | **`madvise`** |
+| IPC | 0.555 | **0.651** | 0.581 |
+| 主线程占用 | 78–84% | 64% | 90%（改 THP 前） |
+| 内核态占比 | 30–51% | 46% | 51%（改 THP 前） |
+| dTLB 缺失/帧 | 87.5 K | 20–27 K | ≈41 K |
+| GPU 负载 | 39.7% | 明显上升 | 58.6%（改 THP 前）→ 接近满 |
+| 限制方 | 主线程内核态 | 主线程内核态 | **GPU** |
+
 |---|---|---|
 | 静止 FPS | 24.9 | **60**（稳定） |
 | 跑动 FPS | 20–30 | **45–55** |
@@ -195,20 +291,20 @@
 
 ---
 
-## 7. 现状与剩余空间
+## 8. 现状与剩余空间
 
-- 静止 60 fps：已到显示器上限。
-- 跑动 45–55 fps：剩余瓶颈是**主线程内核态仍有约 290 ms/秒**（约 46% 的 CPU 时间在内核），Wine 的 SUD 陷阱无法靠参数消除，只能等上游补丁或换构建。
-- 可继续尝试（按投入产出）：
-  1. `PROTON_NO_FSYNC=1` 关掉 ntsync，退回传统同步原语，看切换开销是否下降；
-  2. 换 GE-Proton 等其它 Wine 构建（旧版无 SUD，可能直接绕开这批陷阱，代价是兼容性）；
-  3. 降一档画质 / 渲染比例：确定能把跑动拉回 60，代价是画面；
-  4. 关注上游：CachyOS/linux PR #15 与 CachyOS/wine-cachyos PR #37（SUD direct-upcall）合并后可直接再拿 10–15%。
-- 不建议再折腾的方向（已实测无效）：THP、swapoff、KSM、亲和力/SMT、MangoHud、杀后台、D3D12、DXVK 变体（未测但收益极小）。
+- 大世界跑动 **≈50 fps**（从 30 起）。CPU 侧三个大头都解决了，**现在的限制方是 GPU**：30 fps 时 GPU 每帧工作 19.5 ms（58.6% × 33.3 ms），而 50 fps 一帧只有 20 ms，刚好占满。
+- 继续抠 CPU 已经没有意义，往 60 fps 只能减 GPU 工作量：
+  1. 渲染分辨率降一档（1920×1080 → 1600×900 约 −17%，正好对应缺口）；
+  2. 阴影 / 抗锯齿 / 后期各降一档；
+  3. 本作带 XeSS 插件，可在设置里开启。
+- 已实测无效、不必再试：swapoff、KSM、亲和力 / SMT、MangoHud、杀后台、D3D12（VKD3D 更慢）。
+- 未测、收益存疑：`PROTON_NO_FSYNC=1` 关掉 ntsync、换 GE-Proton、DXVK 变体（sarek / low-latency）。
+- 上游动态：CachyOS/linux PR #15 与 CachyOS/wine-cachyos PR #37（SUD direct-upcall）合并后 Wine 侧还能再拿一成多；`CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y` 这个默认值也值得给 CachyOS 提个 issue。
 
 ---
 
-## 8. 复现与工具
+## 9. 复现与工具
 
 ```bash
 # 1) 计时源（已修）
@@ -219,8 +315,14 @@ cat /sys/devices/system/clocksource/clocksource0/current_clocksource   # 期望 
 sudo ./fix-mitigations.sh      # 追加 mitigations=off
 cat /sys/devices/system/cpu/vulnerabilities/tsa                          # 修复后应为 Vulnerable
 sudo ./fix-mitigations.sh --revert                                  # 回滚
+# 3) 透明大页（已修）
+echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled   # 立即生效
+sudo sed -i 's/ mitigations=off"/ mitigations=off transparent_hugepage=madvise"/' /etc/default/limine
+sudo limine-update                                                    # 永久生效
+cat /sys/kernel/mm/transparent_hugepage/enabled                       # 期望 [madvise]
 
-# 3) 测量（游戏运行中）
+
+# 4) 测量（游戏运行中）
 ./ipc-ab.sh probe inworld 20 55    # 参数：标签 秒数 MangoHud读数
 ./ipc-ab.sh report                 # 对比表
 ./ipc-ab.sh frame                  # 调试：看日志里的帧计数
@@ -230,7 +332,7 @@ sudo ./fix-mitigations.sh --revert                                  # 回滚
 
 ---
 
-## 9. 附录：测量方法
+## 10. 附录：测量方法
 
 测量没有用第三方工具，只用标准接口，方便任何人复现：
 
@@ -252,27 +354,31 @@ sudo ./fix-mitigations.sh --revert                                  # 回滚
 | inworld | 11:26:36 | 20 s | 30（手工） | 42.87 G | 26.44 G | 0.617 | 16.29 s | 10.88 s | 4.79 s | 30.6% |
 | fresh | 11:43:13 | 10 s | na | 16.46 G | 9.73 G | 0.591 | 8.71 s | 4.09 s | 4.30 s | **51.3%** |
 | post-mitig | 12:18:01 | 20 s | na | 27.75 G | 18.06 G | **0.651** | 13.09 s | 6.87 s | 5.86 s | 46.0% |
+| openworld | 13:18:36 | 20 s | 30（手工） | 35.89 G | 20.85 G | 0.581 | 18.15 s | 8.58 s | 9.04 s | **51.3%** |
 
-> 前 3 行在 `tsc=reliable` 生效前后混合，第 4 行是 TSC 已修 + 缓解全开，第 5 行是两者都修完。
+> 前 3 行在 `tsc=reliable` 生效前后混合，第 4 行是 TSC 已修 + 缓解全开，第 5 行是两者都修完，最后一行是**大世界、THP 仍为 `always`** 时（这正是 108 次/帧巨页分配的现场）。
 
 ---
 
-## 10. 经验教训
+## 11. 经验教训
 
 1. **"帧时间极其稳定但偏低"永远是 CPU 侧固定开销，不是 GPU 抖动**——先拆帧预算，别急着换驱动。
 2. **`cpu_load` 这种 12 线程平均值会骗人**：主线程 78% 单核摊到 12 线程只有 6.5%，看起来"CPU 不高"。
 3. **先确认时钟源**：`current_clocksource` 不含 `tsc` 时，任何"每次都问时间"的引擎都会被打穿，而且症状会伪装成"CPU 忙"。
 4. **内核态占比是最强的定位信号**：用户态 15 ms 够 60 fps，却只跑 30 fps，剩下 8 ms 一定在"进出内核"这条路上。
 5. **别信"Wine 就是慢一倍"的笼统结论**：这里真正的变量是 SUD 陷阱密度 × 缓解开销，两者都是可测量、可绕开的。
+6. **大页不是越多越好**：`THP=always` 让每次缺页都塞 2 MB，W^X 的 JIT 加碎片化堆会把它放大成每帧上百次 2 MB 复制。内核的编译默认值一样可能是坑，`CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS=y` 是发行版的主动选择而不是"Linux 默认"。
+7. **能采内核符号就直接看内核在干什么**：这次热点一眼就是 `prep_new_page` / `do_huge_pmd_wp_page`，比在 Wine 源码里猜快一个数量级。前提是 `kernel.perf_event_paranoid=0` 与 `kernel.kptr_restrict=0`。
 
 ---
 
-## 11. 相关链接
+## 12. 相关链接
 
 - [CachyOS/proton-cachyos#322](https://github.com/CachyOS/proton-cachyos/issues/322) —— 同构分析：SIGSYS 陷阱占比与 `tsa=off spec_rstack_overflow=off` 的实测收益
 - [Wine 11.5 引入 Syscall User Dispatch 支持](https://www.gamingonlinux.com/2026/03/wine-11-5-released-with-support-for-syscall-user-dispatch-on-linux)
 - [dawn-winery/dwproton#100](https://dawn.wine/dawn-winery/dwproton/issues/100) —— 本游戏在 dwproton 上的登录黑屏跟踪（与本报告的性能问题无关，但同属该游戏的 Linux 适配）
 - [QiE2035/apfix](https://github.com/QiE2035/azurpromilia-proton-fix) —— 同一款游戏的 **黑屏** 修复（本报告讲的是 **掉帧**，两者互补）
+- [内核文档：Transparent Hugepage](https://docs.kernel.org/admin-guide/mm/transhuge.html) —— `always` / `madvise` 的语义，以及 `khugepaged` 各参数的代价
 
 > 如果你在自己的机器上验证了其中任何一步，欢迎在 issue 里补充你的硬件与数字——
 > 尤其是"Windows 侧每帧周期数"，那是唯一还没补齐的对照项。

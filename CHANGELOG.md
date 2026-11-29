@@ -7,9 +7,10 @@
 
 ### Added
 
-- [docs/performance.md](docs/performance.md)：Linux 掉帧诊断报告。两个根因（内核计时源退化为
-  HPET、CPU 侧信道缓解叠加 Wine 的 Syscall User Dispatch）与对应的启动参数修法，
-  含完整测量方法、排除项与被否证的假设。
+- [docs/performance.md](docs/performance.md)：Linux 掉帧诊断报告。三个根因（内核计时源退化为
+  HPET、CPU 侧信道缓解叠加 Wine 的 Syscall User Dispatch、CachyOS 内核把透明大页编译成
+  `always` 导致每帧上百次 2 MB 巨页写时复制）与对应的启动参数修法，含完整测量方法、
+  排除项与被否证的假设。
 
 ### Changed
 

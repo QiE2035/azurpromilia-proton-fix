@@ -147,14 +147,16 @@ tests/           签名、引擎、CLI 三组用例（不依赖游戏文件）
 ## 性能：帧率只有 Windows 的一半？
 
 本项目只解决**黑屏**。如果你已经能进游戏、但帧率只有 Windows 的一半（典型 25–30 fps 对 60 fps，
-并且 GPU 占用明显没吃满），那是另外两个与游戏本身无关的系统级问题：
+并且 GPU 占用明显没吃满），那是另外三个与游戏本身无关的系统级问题：
 
 | 根因 | 怎么认 | 修法 |
 | --- | --- | --- |
 | 计时源退化成 HPET | `current_clocksource` 里没有 `tsc`；perf 里 `read_hpet` 排进内核热点 | 启动参数加 `tsc=reliable` |
 | CPU 侧信道缓解 × Wine 的 Syscall User Dispatch | 主线程 30–50% 的 CPU 时间在内核态，IPC 长期低于 0.7 | 启动参数加 `mitigations=off`（有安全代价，可回滚） |
+| 透明大页被编译成 `always` | `transparent_hugepage/enabled` 显示 `[always]`；perf 热点是 `prep_new_page` / `do_huge_pmd_wp_page`；`thp_fault_alloc` 每秒上千次 | 启动参数加 `transparent_hugepage=madvise`，或运行时 `echo madvise \| sudo tee /sys/kernel/mm/transparent_hugepage/enabled` |
 
-在一台 Ryzen 5 5600H + RTX 3050 Laptop 上，两项合起来把 24.9 fps 拉到 **静止 60 fps / 跑动 45–55 fps**。
+在一台 Ryzen 5 5600H + RTX 3050 Laptop 上，三项合起来把 24.9 fps 拉到**新手村静止 60 / 跑动 45–55**；
+大世界从 30 fps 回到 **≈50 fps**，此后瓶颈转移到 GPU（想再上 60 得降一档渲染分辨率或画质）。
 完整证据链、可复现的测量方法与前后对比见 [docs/performance.md](docs/performance.md)。
 
 ## 状态
